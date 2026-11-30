@@ -77,6 +77,8 @@ program's example input is the initial value.
    floating-point summation order upstream is not amplified through later layers.
 5. Captures run single-threaded with the workload's ATen CPU kernel set, so a bundle's
    floating-point values do not depend on the capturing machine's CPU.
+6. A selected out-of-tree lowering must produce the captured tensor result types
+   in source order. Exceptions and invalid IR from that rule abort conversion.
 
 ## IR
 

@@ -48,6 +48,27 @@ def test_external_multi_result_source_reaches_distinct_returns():
     assert list(function.body.block.last_op.operands) == list(function.body.block.args)[::-1]
 
 
+@pytest.mark.parametrize("failure", ["missing", "swapped", "wrong_primary", "exception"])
+def test_external_rule_refuses_invalid_result_abi(failure):
+    class Pair(torch.nn.Module):
+        def forward(self, lhs, rhs):
+            return torch.ops.m2m_test.reverse_pair(lhs, "typed", right=rhs)
+
+    def lower(operands, meta, name):
+        lhs, rhs = operands
+        if failure == "missing":
+            return DecompResult(result=rhs)
+        if failure == "swapped":
+            return DecompResult(result=lhs, results=[lhs, rhs])
+        if failure == "wrong_primary":
+            return DecompResult(result=lhs, results=[rhs, lhs])
+        raise TypeError("unsupported provider signature")
+
+    args = (torch.ones(3, dtype=torch.int32), torch.zeros(2, 4))
+    with pytest.raises(ValueError, match="Out-of-tree decomposition m2m_test.reverse_pair.default"):
+        convert(Pair(), args, decompositions={"m2m_test.reverse_pair.default": lower})
+
+
 def test_capture_saved_authored_export_with_typed_rule(tmp_path, monkeypatch):
     class Dropout(torch.nn.Module):
         def forward(self, x):
