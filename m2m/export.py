@@ -6,6 +6,7 @@ failed export is never replaced by a different program.
 
 from __future__ import annotations
 
+import copy
 import operator
 from typing import Any
 
@@ -21,6 +22,24 @@ _NON_STRICT_RETRY = ("FakeTensor", "GuardOnDataDependentSymNode", "data-dependen
 
 def is_exported_program(value: Any) -> bool:
     return hasattr(value, "graph_signature") and hasattr(value, "graph_module")
+
+
+def copy_exported_program(exported: Any) -> Any:
+    """Copy the graph and signature while sharing the read-only tensor payloads."""
+    payloads = (*exported.state_dict.values(), *exported.constants.values(), exported.example_inputs)
+    memo = {id(value): value for value in payloads}
+    for module in exported.graph_module.modules():
+        if not isinstance(module, torch.fx.GraphModule):
+            continue
+        graph = copy.deepcopy(module.graph, memo)
+        # FX's copy can rename placeholders that shadow Python builtins.
+        # Restore the source names before the GraphModule is recompiled.
+        for original, cloned in zip(module.graph.nodes, graph.nodes, strict=True):
+            if cloned.name != original.name:
+                cloned.name = original.name
+                graph._graph_namespace._rename_object(cloned, original.name)
+        memo[id(module.graph)] = graph
+    return copy.deepcopy(exported, memo)
 
 
 def export_module(model: torch.nn.Module, example_inputs: tuple[Any, ...]) -> Any:

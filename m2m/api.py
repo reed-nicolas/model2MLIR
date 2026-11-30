@@ -9,7 +9,6 @@ MLIR. Quantize ops of a PT2E-quantized program stay explicit as
 from __future__ import annotations
 
 import contextlib
-import copy
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any
@@ -17,7 +16,7 @@ from typing import Any
 from xdsl.dialects.builtin import ArrayAttr, DictionaryAttr, ModuleOp, StringAttr
 from xdsl.dialects.func import FuncOp
 
-from m2m.export import prepare_program
+from m2m.export import copy_exported_program, prepare_program
 from m2m.ir.text import module_to_text
 
 #: Argument kinds, matching ``torch.export`` input kinds.
@@ -115,13 +114,7 @@ def convert(
 
     from m2m.coverage import original_sites, trace_sites
     from m2m.export import export_module, is_exported_program
-    if is_exported_program(model):
-        # Preparation rewrites FX graphs and call signatures. Copy those while
-        # sharing the read-only payloads, which can be full model weights.
-        payloads = (*model.state_dict.values(), *model.constants.values(), model.example_inputs)
-        original = copy.deepcopy(model, {id(value): value for value in payloads})
-    else:
-        original = export_module(model, tuple(example_inputs))
+    original = copy_exported_program(model) if is_exported_program(model) else export_module(model, tuple(example_inputs))
     sites = original_sites(original, extra_targets=decompositions or ())
     exported = prepare_program(original, tuple(example_inputs))
     provenance = trace_sites(exported, sites)

@@ -191,3 +191,18 @@ def test_saved_export_with_state_mutation_is_refused_before_replay(tmp_path, mon
         capture(workload, format="as_authored", out=out)
     assert not out.exists()
     assert torch.equal(source.state_dict["value"], torch.zeros(2))
+
+
+def test_saved_export_keeps_builtin_placeholder_name(tmp_path):
+    inputs = (torch.ones(2, 3),)
+    source = torch.export.export(torch.nn.Linear(3, 2), inputs)
+    archive = tmp_path / "linear.pt2"
+    torch.export.save(source, archive)
+    restored = torch.export.load(archive)
+    (user_input,) = restored.graph_signature.user_inputs
+    assert user_input == "input"
+    result = convert(restored, inputs)
+    assert result.opaque_calls == {}
+    result.module.verify()
+    assert result.arguments[-1].name == user_input
+    assert restored.graph_signature.user_inputs == (user_input,)
