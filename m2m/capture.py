@@ -23,6 +23,7 @@ import torch
 from m2m import __version__
 from m2m.api import convert
 from m2m.bundle import portable_tensor, to_numpy, validate_bundle, write_manifest, write_program
+from m2m.export import is_exported_program
 from m2m.inspect import census
 from m2m.workload import Workload, load_workload
 
@@ -184,8 +185,9 @@ def _check_cpu_capability(workload: Workload) -> str:
 
 def capture(workload: str | Path | Workload, *, format: str, out: str | Path,
             recipe: str | Path | dict | None = None, seed: int | None = None,
-            overrides: list[str] = (), allow_opaque: bool = False, conv_lowering: str | None = None) -> Path:
-    """Capture every program of ``workload``; returns the bundle directory."""
+            overrides: list[str] = (), allow_opaque: bool = False, conv_lowering: str | None = None,
+            decompositions: dict | None = None) -> Path:
+    """Capture a workload, optionally using the same source-operator rules as ``convert``."""
     if format not in FORMATS:
         raise CaptureError(f"format must be one of {FORMATS}")
     if not isinstance(workload, Workload):
@@ -218,14 +220,30 @@ def capture(workload: str | Path | Workload, *, format: str, out: str | Path,
         _bind_inputs(program, float_goldens)
         bindings += [{"from": {"program": source, "result": result}, "to": {"program": program.name, "input": index}}
                      for index, (source, result) in sorted(program.bindings.items())]
+        module = program.module
+        executable = module
+        result = None
+        convert_s = 0.0
+        if is_exported_program(module):
+            if loaded_recipe is not None:
+                raise CaptureError(f"{program.name}: int8 calibration requires an nn.Module")
+            # Functionalization exposes mutations that are still in-place calls
+            # in the original export. Check both signatures before replay.
+            convert_started = time.perf_counter()
+            result = convert(module, program.inputs, conv_lowering=conv_lowering, decompositions=decompositions)
+            convert_s = time.perf_counter() - convert_started
+            for signature in (module.graph_signature, result.exported_program.graph_signature):
+                if signature.buffers_to_mutate or signature.user_inputs_to_mutate:
+                    raise CaptureError(f"{program.name}: saved export contains state or input mutations")
+            executable = module.module()
         with torch.no_grad():
-            float_outputs = _outputs(program.module(*program.inputs))
-        module, record, golden, reference, conversion_goldens = program.module, None, float_outputs, None, None
+            float_outputs = _outputs(executable(*program.inputs))
+        record, golden, reference, conversion_goldens = None, float_outputs, None, None
         framework_sites = None
         if loaded_recipe is not None:
             from m2m.coverage import original_sites
-            from m2m.export import export_module, is_exported_program
-            original = module if is_exported_program(module) else export_module(module, program.inputs)
+            from m2m.export import export_module
+            original = export_module(module, program.inputs)
             framework_sites = list(original_sites(original).values())
             del original
             quantized, record, quantized_golden, conversion_goldens = _quantize(program, loaded_recipe)
@@ -233,7 +251,8 @@ def capture(workload: str | Path | Workload, *, format: str, out: str | Path,
                 module, golden, reference = quantized, quantized_golden, float_outputs
                 record["agreement"] = _agreement(golden, float_outputs)
         quantized_at = time.perf_counter()
-        result = convert(module, program.inputs, conv_lowering=conv_lowering)
+        if result is None:
+            result = convert(module, program.inputs, conv_lowering=conv_lowering, decompositions=decompositions)
         converted_at = time.perf_counter()
         if result.opaque_calls and not allow_opaque:
             raise CaptureError(f"{program.name}: ops left as opaque calls: {result.opaque_calls}")
@@ -248,8 +267,8 @@ def capture(workload: str | Path | Workload, *, format: str, out: str | Path,
                               arguments=result.arguments, outputs=golden, reference_fp32=reference,
                               int8_conversion_goldens=conversion_goldens)
         float_goldens[program.name] = float_outputs
-        timing[program.name] = {"reference_and_quantize_s": round(quantized_at - clock, 3),
-                                "convert_s": round(converted_at - quantized_at, 3),
+        timing[program.name] = {"reference_and_quantize_s": round(quantized_at - clock - convert_s, 3),
+                                "convert_s": round(converted_at - quantized_at + convert_s, 3),
                                 "write_s": round(time.perf_counter() - converted_at, 3)}
         programs.append({"name": program.name, "dir": f"programs/{program.name}", **entry,
                          "aten_ops": result.aten_ops, "original_aten_sites": result.original_aten_sites if framework_sites is None else framework_sites,

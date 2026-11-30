@@ -1,8 +1,15 @@
 """An out-of-tree lowering can retain typed tuple results, tensor positions, and scalar arguments."""
+import hashlib
+
+import pytest
 import torch
+from safetensors.torch import load_file
 
 from m2m import convert
+from m2m.bundle import validate_bundle
+from m2m.capture import CaptureError, capture
 from m2m.ir.decompositions import DecompResult
+from m2m.workload import Program, Workload
 
 
 library = torch.library.Library("m2m_test", "FRAGMENT")
@@ -39,3 +46,94 @@ def test_external_multi_result_source_reaches_distinct_returns():
     assert result.opaque_calls == {}
     function = next(op for op in result.module.walk() if op.name == "func.func")
     assert list(function.body.block.last_op.operands) == list(function.body.block.args)[::-1]
+
+
+def test_capture_saved_authored_export_with_typed_rule(tmp_path, monkeypatch):
+    class Dropout(torch.nn.Module):
+        def forward(self, x):
+            return torch.dropout(x, 0.0, False)
+
+    class Authored(torch.nn.Module):
+        def __init__(self, codes, exponents):
+            super().__init__()
+            self.register_buffer("codes", codes)
+            self.register_buffer("exponents", exponents, persistent=False)
+            self.dropout = Dropout()
+
+        def forward(self, x):
+            codes, exponents = torch.ops.m2m_test.reverse_pair(self.exponents, "raw", right=self.codes)
+            return self.dropout(x), codes, exponents
+
+    raw = torch.tensor([0, 128, 1, 56, 126, 255], dtype=torch.uint8)
+    exponents = torch.tensor([-4, 2], dtype=torch.int32)
+    args = (torch.tensor([-0.0, 1.0], dtype=torch.bfloat16),)
+    source = torch.export.export(Authored(raw.view(torch.float8_e4m3fn), exponents), args,
+                                 preserve_module_call_signature=("dropout",))
+    archive = tmp_path / "authored.pt2"
+    torch.export.save(source, archive)
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    restored = torch.export.load(archive)
+    original_graph = str(restored.graph)
+    original_signature = str(restored.graph_signature)
+    assert len(restored.module_call_graph) == 2
+    config = {"schema": "m2m.workload", "name": "authored", "entry": "model:build"}
+    (tmp_path / "workload.toml").write_text('schema = "m2m.workload"\nname = "authored"\nentry = "model:build"\n')
+    workload = Workload("authored", tmp_path, "model:build", 0, {}, config=config)
+    monkeypatch.setattr(Workload, "build", lambda self, *, seed: [Program("forward", restored, args)])
+
+    rejected = tmp_path / "unlowered"
+    with pytest.raises(CaptureError, match="opaque calls"):
+        capture(workload, format="as_authored", out=rejected)
+    assert not rejected.exists()
+
+    calls = []
+
+    def lower(operands, meta, name):
+        calls.append(name)
+        lhs, rhs = operands
+        assert meta["_fx_args"][1] == "raw"
+        assert meta["_fx_ssa_args"] == {0: lhs, 2: rhs}
+        assert meta["_fx_result_types"] == (rhs.type, lhs.type)
+        return DecompResult(ops=[], result=rhs, results=[rhs, lhs], region_ids=[])
+
+    bundle = capture(workload, format="as_authored", out=tmp_path / "bundle",
+                     decompositions={"m2m_test.reverse_pair.default": lower})
+    assert calls == ["reverse_pair"]
+    (program,) = validate_bundle(bundle)["programs"]
+    directory = bundle / program["dir"]
+    weights = load_file(directory / "weights.safetensors")
+    state = {row["target"]: weights[row["key"]] for row in program["arguments"] if row["kind"] == "buffer"}
+    assert torch.equal(state["codes"].view(torch.uint8), raw)
+    assert torch.equal(state["exponents"], exponents)
+    outputs = load_file(directory / "outputs.safetensors")
+    assert torch.equal(outputs["out0"].view(torch.uint16), args[0].view(torch.uint16))
+    assert torch.equal(outputs["out1"].view(torch.uint8), raw)
+    assert torch.equal(outputs["out2"], exponents)
+    assert str(restored.graph) == original_graph
+    assert str(restored.graph_signature) == original_signature
+    assert len(restored.module_call_graph) == 2
+    assert torch.equal(restored.state_dict["codes"].view(torch.uint8), raw)
+    assert torch.equal(restored.constants["exponents"], exponents)
+    assert hashlib.sha256(archive.read_bytes()).hexdigest() == digest
+
+
+def test_saved_export_with_state_mutation_is_refused_before_replay(tmp_path, monkeypatch):
+    class Mutates(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("value", torch.zeros(2))
+
+        def forward(self, x):
+            self.value.add_(x)
+            return self.value
+
+    args = (torch.ones(2),)
+    source = torch.export.export(Mutates(), args)
+    assert not source.graph_signature.buffers_to_mutate
+    workload = Workload("mutates", tmp_path, "model:build", 0, {})
+    monkeypatch.setattr(Workload, "build", lambda self, *, seed: [Program("forward", source, args)])
+    out = tmp_path / "bundle"
+    with pytest.raises(CaptureError, match="mutations"):
+        capture(workload, format="as_authored", out=out)
+    assert not out.exists()
+    assert torch.equal(source.state_dict["value"], torch.zeros(2))

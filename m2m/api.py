@@ -9,6 +9,7 @@ MLIR. Quantize ops of a PT2E-quantized program stay explicit as
 from __future__ import annotations
 
 import contextlib
+import copy
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any
@@ -112,7 +113,13 @@ def convert(
 
     from m2m.coverage import original_sites, trace_sites
     from m2m.export import export_module, is_exported_program
-    original = model if is_exported_program(model) else export_module(model, tuple(example_inputs))
+    if is_exported_program(model):
+        # Preparation rewrites FX graphs and call signatures. Copy those while
+        # sharing the read-only payloads, which can be full model weights.
+        payloads = (*model.state_dict.values(), *model.constants.values(), model.example_inputs)
+        original = copy.deepcopy(model, {id(value): value for value in payloads})
+    else:
+        original = export_module(model, tuple(example_inputs))
     sites = original_sites(original)
     exported = prepare_program(original, tuple(example_inputs))
     provenance = trace_sites(exported, sites)
