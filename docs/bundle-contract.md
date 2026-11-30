@@ -65,6 +65,10 @@ program's example input is the initial value.
 1. Every function argument has exactly one source tensor whose dtype and shape equal
    the argument's tensor type. Shapes are static. Dtypes use MLIR spelling (`f32`,
    `f64`, `bf16`, `f8E4M3FN`, `i64`, `i32`, `i8`, `i1`, `ui8`).
+   The manifest's ordered argument names also serve as tensor keys. New captures
+   record each argument's name, kind, and lifted target (when present) as
+   `prov.arg_name`, `prov.arg_kind`, and `prov.arg_target` in the MLIR function's
+   `arg_attrs`. Verification checks these identities when present.
 2. `model.mlir` is printed in generic form, contains no absolute paths, and parses with
    upstream MLIR (with `--allow-unregistered-dialect` when `quant_ext` is present).
 3. A bundle with an opaque `func.call` is written only with `--allow-opaque`.

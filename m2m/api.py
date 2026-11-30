@@ -14,7 +14,8 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any
 
-from xdsl.dialects.builtin import ModuleOp, StringAttr
+from xdsl.dialects.builtin import ArrayAttr, DictionaryAttr, ModuleOp, StringAttr
+from xdsl.dialects.func import FuncOp
 
 from m2m.export import prepare_program
 from m2m.ir.text import module_to_text
@@ -65,7 +66,8 @@ def _arguments(exported: Any, example_inputs: tuple[Any, ...]) -> list[Argument]
             target = None
         else:
             target = str(spec.target)
-            value = state[target] if target in state else constants[target]
+            lifted_constant = kind == "constant" or (kind == "buffer" and spec.persistent is False)
+            value = (constants if lifted_constant else state)[target]
         arguments.append(Argument(index, spec.arg.name, kind, target, value))
     if next(user_inputs, None) is not None:
         raise ConversionError("example inputs exceed the exported user inputs")
@@ -132,11 +134,20 @@ def convert(
     if errors:
         raise ConversionError(f"{len(errors)} import errors: {errors[:3]}")
     module.attributes["prov.level"] = StringAttr("linalg-on-tensors")
+    arguments = _arguments(exported, tuple(example_inputs))
+    entry = next(op for op in module.ops if isinstance(op, FuncOp) and op.sym_name.data == func_name)
+    identities = []
+    for argument in arguments:
+        identity = {"prov.arg_name": StringAttr(argument.name), "prov.arg_kind": StringAttr(argument.kind)}
+        if argument.target is not None:
+            identity["prov.arg_target"] = StringAttr(argument.target)
+        identities.append(DictionaryAttr(identity))
+    entry.properties["arg_attrs"] = ArrayAttr(identities)
     return ConversionResult(
         mlir_text=module_to_text(module),
         module=module,
         exported_program=exported,
-        arguments=_arguments(exported, tuple(example_inputs)),
+        arguments=arguments,
         aten_ops=_aten_ops(exported),
         original_aten_sites=provenance,
         opaque_calls=opaque_calls(module),

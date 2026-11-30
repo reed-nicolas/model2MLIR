@@ -138,7 +138,7 @@ def _load_tensors(path: Path):
 
 def validate_bundle(bundle_dir: str | Path, *, allow_opaque: bool = False) -> dict[str, Any]:
     """Check a bundle against the contract; returns ``bundle.json`` or raises ``BundleError``."""
-    from xdsl.dialects.builtin import TensorType
+    from xdsl.dialects.builtin import StringAttr, TensorType
 
     from m2m.ir.text import parse_module
 
@@ -149,6 +149,8 @@ def validate_bundle(bundle_dir: str | Path, *, allow_opaque: bool = False) -> di
         problems.append(f"schema is {manifest.get('schema')!r}, expected {SCHEMA!r}")
     for program in manifest.get("programs", []):
         name, directory = program["name"], bundle_dir / program["dir"]
+        if "model.mlir" not in program["files"]:
+            problems.append(f"{name}: model.mlir has no file record")
         for file, record in program["files"].items():
             path = directory / file
             if not path.is_file():
@@ -173,7 +175,32 @@ def validate_bundle(bundle_dir: str | Path, *, allow_opaque: bool = False) -> di
         if len(argument_types) != len(program["arguments"]):
             problems.append(f"{name}: {len(argument_types)} function arguments, "
                             f"{len(program['arguments'])} in bundle.json")
-        for row, mlir_type in zip(program["arguments"], argument_types):
+        arg_attrs = func.arg_attrs.data if func.arg_attrs is not None else ()
+        has_identities = any("prov.arg_name" in attrs.data for attrs in arg_attrs)
+        if has_identities and len(arg_attrs) != len(argument_types):
+            problems.append(f"{name}: argument identity count does not match the function signature")
+            continue
+        seen = set()
+        for index, (row, mlir_type) in enumerate(zip(program["arguments"], argument_types)):
+            if row["index"] != index:
+                problems.append(f"{name}: arguments are not in function order at {index}")
+            if row["name"] in seen or row["key"] != row["name"]:
+                problems.append(f"{name}: argument {index} has a duplicate name or mismatched tensor key")
+            seen.add(row["name"])
+            if row["kind"] == "input":
+                valid_source = row["source"] in {"inputs.npz", "inputs.safetensors"} and row["target"] is None
+            else:
+                valid_source = (row["kind"] in {"parameter", "buffer", "constant"}
+                                and row["source"] == "weights.safetensors" and isinstance(row["target"], str))
+            if not valid_source:
+                problems.append(f"{name}: argument {index} has a source inconsistent with its kind and target")
+            if has_identities:
+                identity = arg_attrs[index].data
+                target = StringAttr(row["target"]) if isinstance(row["target"], str) else None
+                if (identity.get("prov.arg_name") != StringAttr(row["name"])
+                        or identity.get("prov.arg_kind") != StringAttr(row["kind"])
+                        or identity.get("prov.arg_target") != target):
+                    problems.append(f"{name}: argument {index} identity differs from the function signature")
             stored = sources.get(row["source"], {}).get(row["key"])
             if stored is None:
                 problems.append(f"{name}: argument {row['index']} ({row['name']}) has no tensor")
