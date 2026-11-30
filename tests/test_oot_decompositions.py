@@ -4,11 +4,13 @@ import hashlib
 import pytest
 import torch
 from safetensors.torch import load_file
+from xdsl.dialects.tensor import CastOp
 
 from m2m import convert
 from m2m.bundle import validate_bundle
 from m2m.capture import CaptureError, capture
 from m2m.ir.decompositions import DecompResult
+from m2m.ir.text import parse_module
 from m2m.workload import Program, Workload
 
 
@@ -46,6 +48,37 @@ def test_external_multi_result_source_reaches_distinct_returns():
     assert result.opaque_calls == {}
     function = next(op for op in result.module.walk() if op.name == "func.func")
     assert list(function.body.block.last_op.operands) == list(function.body.block.args)[::-1]
+
+
+def test_external_rule_keeps_original_source_site_in_emitted_ir():
+    class Pair(torch.nn.Module):
+        def forward(self, lhs, rhs):
+            return torch.ops.m2m_test.reverse_pair(lhs, "source", right=rhs)
+
+    source_sites = []
+
+    def lower(operands, meta, name):
+        source_sites.extend(meta["_original_sites"])
+        lhs, rhs = operands
+        casts = [CastOp(value, value.type) for value in (rhs, lhs)]
+        values = [cast.dest for cast in casts]
+        return DecompResult(ops=casts, result=values[0], results=values)
+
+    args = (torch.ones(3, dtype=torch.int32), torch.zeros(2, 4))
+    target = "m2m_test.reverse_pair.default"
+    result = convert(torch.export.export(Pair(), args), args, decompositions={target: lower})
+    (site,) = result.original_aten_sites
+    assert site["overload"] == target
+    assert site["schema"] == str(torch.ops.m2m_test.reverse_pair.default._schema)
+    assert site["args"][1] == "source"
+    assert site["kwargs"]["right"]["shape"] == ["2", "4"]
+    assert source_sites == [site["site"]]
+    assert site["decomposed_nodes"] == ["reverse_pair", "getitem", "getitem_1"]
+    module = parse_module(result.mlir_text)
+    module.verify()
+    casts = [op for op in module.walk() if isinstance(op, CastOp)]
+    assert len(casts) == 2
+    assert [[attr.data for attr in op.attributes["prov.original_sites"]] for op in casts] == [source_sites] * 2
 
 
 @pytest.mark.parametrize("failure", ["missing", "swapped", "wrong_primary", "exception"])

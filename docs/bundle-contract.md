@@ -133,4 +133,9 @@ source operators using the same typed rules as `convert`.
 
 Each program carries `original_aten_sites` from the exported framework graph and `deployed_aten_sites` from the graph passed to conversion. Each site includes the overload and operand signatures. A deployed site's `decomposed_nodes` and the emitted `prov.original_sites` attribute use FX decomposition ancestry. A PT2E rewrite produces a new graph, so site names across the quantizer boundary have separate identities.
 
+The site lists also cover source operators explicitly selected by an out-of-tree
+rule, including their registered schema when available. The rule can read the
+same source identifiers in `_original_sites` in its FX metadata when Torch
+preserves the ancestry.
+
 `m2m coverage [BUNDLE ...]` writes the installed ATen registry, capture digests and observed call sites as JSON. With the `coverage` extra installed, `m2m probe-aten mm addmm bmm --limit 2 --out SAMPLES` exports upstream PyTorch OpInfo examples and records failed and opaque conversions alongside successes.

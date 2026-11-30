@@ -122,7 +122,7 @@ def convert(
         original = copy.deepcopy(model, {id(value): value for value in payloads})
     else:
         original = export_module(model, tuple(example_inputs))
-    sites = original_sites(original)
+    sites = original_sites(original, extra_targets=decompositions or ())
     exported = prepare_program(original, tuple(example_inputs))
     provenance = trace_sites(exported, sites)
     importer = FXImporter(func_name=func_name, dynamic_decompositions=dict(decompositions or {}))
