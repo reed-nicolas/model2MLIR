@@ -15,10 +15,13 @@ import time
 import tomllib
 from importlib import metadata
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
+
+if TYPE_CHECKING:
+    from xdsl.ir import Dialect
 
 from m2m import __version__
 from m2m.api import convert
@@ -57,7 +60,9 @@ def _git_commit() -> str | None:
     try:
         head = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True,
                               text=True, check=True).stdout.strip()
-        dirty = subprocess.run(["git", "-C", str(root), "status", "--porcelain", "--", "m2m"],
+        dirty = subprocess.run(["git", "-C", str(root), "status", "--porcelain", "--", "m2m",
+                                ":(exclude,icase)*hammer*", ":(exclude,icase)*vlsi*",
+                                ":(exclude,icase)*tstech16c*", ":(exclude,icase)*tstech16i*"],
                                capture_output=True, text=True, check=True).stdout.strip()
     except (OSError, subprocess.CalledProcessError):
         return None
@@ -186,7 +191,7 @@ def _check_cpu_capability(workload: Workload) -> str:
 def capture(workload: str | Path | Workload, *, format: str, out: str | Path,
             recipe: str | Path | dict | None = None, seed: int | None = None,
             overrides: list[str] = (), allow_opaque: bool = False, conv_lowering: str | None = None,
-            decompositions: dict | None = None) -> Path:
+            decompositions: dict | None = None, dialects: tuple[Dialect, ...] = ()) -> Path:
     """Capture a workload, optionally using the same source-operator rules as ``convert``."""
     if format not in FORMATS:
         raise CaptureError(f"format must be one of {FORMATS}")
@@ -298,7 +303,7 @@ def capture(workload: str | Path | Workload, *, format: str, out: str | Path,
         "bindings": bindings,
         "timing": timing,
     })
-    validate_bundle(staging, allow_opaque=allow_opaque)
+    validate_bundle(staging, allow_opaque=allow_opaque, dialects=dialects)
     staging.rename(out)
     return out
 

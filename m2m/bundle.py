@@ -20,9 +20,12 @@ import hashlib
 import json
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from xdsl.ir import Dialect
 
 SCHEMA = "m2m.bundle"
 
@@ -64,6 +67,11 @@ def _tensor_entry(array) -> dict[str, Any]:
             return {"dtype": special[array.dtype], "shape": list(array.shape)}
         return {"dtype": _MLIR_DTYPE[str(array.dtype).removeprefix("torch.")], "shape": list(array.shape)}
     return {"dtype": mlir_dtype(array), "shape": list(array.shape)}
+
+
+def _matches_ir(declared, actual):
+    # Signless i8 carries the raw bytes of either integer storage dtype.
+    return declared == actual or (declared["dtype"] == "ui8" and actual == {**declared, "dtype": "i8"})
 
 
 def portable_tensor(tensor):
@@ -136,7 +144,8 @@ def _load_tensors(path: Path):
         return {key: data[key] for key in data.files}
 
 
-def validate_bundle(bundle_dir: str | Path, *, allow_opaque: bool = False) -> dict[str, Any]:
+def validate_bundle(bundle_dir: str | Path, *, allow_opaque: bool = False,
+                    dialects: tuple[Dialect, ...] = ()) -> dict[str, Any]:
     """Check a bundle against the contract; returns ``bundle.json`` or raises ``BundleError``."""
     from xdsl.dialects.builtin import StringAttr, TensorType
 
@@ -160,7 +169,7 @@ def validate_bundle(bundle_dir: str | Path, *, allow_opaque: bool = False) -> di
         if problems:
             continue
         text = (directory / "model.mlir").read_text()
-        module = parse_module(text)
+        module = parse_module(text, dialects=dialects)
         module.verify()
         func = next(op for op in module.walk() if op.name == "func.func" and op.body.blocks)
         if func.sym_name.data != program["entry"]:
@@ -209,7 +218,7 @@ def validate_bundle(bundle_dir: str | Path, *, allow_opaque: bool = False) -> di
             declared = {"dtype": row["dtype"], "shape": row["shape"]}
             actual = ({"dtype": str(mlir_type.element_type), "shape": list(mlir_type.get_shape())}
                       if isinstance(mlir_type, TensorType) else None)
-            if not (expected == declared == actual):
+            if expected != declared or not _matches_ir(declared, actual):
                 problems.append(f"{name}: argument {row['index']} ({row['name']}) stored {expected}, "
                                 f"declared {declared}, function {actual}")
         if "int8_conversions.npz" in program["files"]:
@@ -228,8 +237,8 @@ def validate_bundle(bundle_dir: str | Path, *, allow_opaque: bool = False) -> di
         for row, mlir_type in zip(program["results"], result_types):
             golden = sources.get(row["golden"], {}).get(row["key"])
             actual = {"dtype": str(mlir_type.element_type), "shape": list(mlir_type.get_shape())}
-            if (golden is None or _tensor_entry(golden) != actual
-                    or {"dtype": row["dtype"], "shape": row["shape"]} != actual):
+            declared = {"dtype": row["dtype"], "shape": row["shape"]}
+            if golden is None or _tensor_entry(golden) != declared or not _matches_ir(declared, actual):
                 problems.append(f"{name}: result {row['index']} golden does not match {actual}")
     if problems:
         raise BundleError("; ".join(problems))

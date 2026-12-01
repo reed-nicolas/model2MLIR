@@ -5,6 +5,9 @@ import pytest
 import torch
 from safetensors.torch import load_file
 from xdsl.dialects.tensor import CastOp
+from xdsl.ir import Dialect
+from xdsl.irdl import IRDLOperation, irdl_op_definition, operand_def, result_def
+from xdsl.utils.exceptions import ParseError
 
 from m2m import convert
 from m2m.bundle import validate_bundle
@@ -48,6 +51,40 @@ def test_external_multi_result_source_reaches_distinct_returns():
     assert result.opaque_calls == {}
     function = next(op for op in result.module.walk() if op.name == "func.func")
     assert list(function.body.block.last_op.operands) == list(function.body.block.args)[::-1]
+
+
+@irdl_op_definition
+class ReversePairOp(IRDLOperation):
+    name = "m2m_test.reverse_pair"
+    left = operand_def()
+    right = operand_def()
+    first = result_def()
+    second = result_def()
+
+
+def test_bundle_verifies_registered_provider_operations(tmp_path, monkeypatch):
+    class Pair(torch.nn.Module):
+        def forward(self, lhs, rhs):
+            return torch.ops.m2m_test.reverse_pair(lhs, "typed", right=rhs)
+
+    def lower(operands, meta, name):
+        op = ReversePairOp.create(operands=operands, result_types=meta["_fx_result_types"])
+        return DecompResult(ops=[op], result=op.first, results=list(op.results))
+
+    dialect = Dialect("m2m_test", [ReversePairOp], [])
+    inputs = (torch.tensor([0, 126, 254], dtype=torch.uint8), torch.ones(2))
+    config = {"schema": "m2m.workload", "name": "extension", "entry": "model:build"}
+    (tmp_path / "workload.toml").write_text('schema = "m2m.workload"\n')
+    workload = Workload("extension", tmp_path, "model:build", 0, {}, config=config)
+    monkeypatch.setattr(Workload, "build", lambda self, *, seed: [Program("forward", Pair(), inputs)])
+    root = capture(workload, format="as_authored", out=tmp_path / "capture",
+                   decompositions={"m2m_test.reverse_pair.default": lower}, dialects=(dialect,))
+    (program,) = validate_bundle(root, dialects=(dialect,))["programs"]
+    assert not program["census"]["opaque_calls"]
+    assert program["arguments"][0]["dtype"] == program["results"][1]["dtype"] == "ui8"
+    assert "tensor<3xi8>" in (root / program["dir"] / "model.mlir").read_text()
+    with pytest.raises(ParseError, match="Operation m2m_test.reverse_pair is not registered"):
+        validate_bundle(root)
 
 
 def test_external_rule_keeps_original_source_site_in_emitted_ir():
