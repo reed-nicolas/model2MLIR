@@ -551,7 +551,7 @@ def capture(workload: str | Path | Workload, *, format: str, out: str | Path,
             convert_started = time.perf_counter()
             source, inputs = _copy_saved_export(module, program.inputs)
             result = _convert_exported_program(source, inputs, conv_lowering=conv_lowering,
-                                               decompositions=decompositions)
+                                               decompositions=decompositions, source_results=program.source_results)
             del source, inputs
             convert_s = time.perf_counter() - convert_started
             _check_saved_signature(program.name, result.exported_program.graph_signature)
