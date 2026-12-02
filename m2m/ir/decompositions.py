@@ -4492,11 +4492,7 @@ def _silu_build(args, out_elem):
 
 
 def decompose_sigmoid(operands, meta, node_name):
-    """aten.sigmoid.default(input) -> 1/(1+exp(-x)) via linalg.generic."""
-    real = _unary_elementwise(operands, meta, "sigmoid", _sigmoid_build)
-    if real is not None:
-        return real
-    return _opaque_decomp("aten_sigmoid", operands, meta, "elementwise", pattern_hint="sigmoid")
+    return _decompose_activation(operands, meta, "sigmoid", _sigmoid_build)
 
 
 def decompose_neg(operands, meta, node_name):
@@ -4510,7 +4506,10 @@ def decompose_neg(operands, meta, node_name):
 
 
 def decompose_silu(operands, meta, node_name):
-    """aten.silu.default(input) with framework division and half opmath."""
+    return _decompose_activation(operands, meta, "silu", _silu_build)
+
+
+def _decompose_activation(operands, meta, kind, build):
     from xdsl.dialects.builtin import BFloat16Type, Float16Type, f32
 
     elem = _t_elem(operands[0]) if operands else None
@@ -4525,7 +4524,7 @@ def decompose_silu(operands, meta, node_name):
         # rounds once. Rounding the sigmoid's intermediate values to half is
         # a different operation, even when exp itself uses a wider libm call.
         wide = _cast_tensor(operands[0], shape, f32)
-        real = _unary_elementwise([wide[1]], meta, "silu", _silu_build, out_elem=f32)
+        real = _unary_elementwise([wide[1]], meta, kind, build, out_elem=f32)
         if real is not None:
             narrow = _cast_tensor(real.result, shape, elem)
             for op in [*wide[0], *narrow[0]]:
@@ -4533,10 +4532,10 @@ def decompose_silu(operands, meta, node_name):
             real.ops = [*wide[0], *real.ops, *narrow[0]]
             real.result = narrow[1]
             return real
-    real = _unary_elementwise(operands, meta, "silu", _silu_build)
+    real = _unary_elementwise(operands, meta, kind, build)
     if real is not None:
         return real
-    return _opaque_decomp("aten_silu", operands, meta, "elementwise", pattern_hint="silu")
+    return _opaque_decomp("aten_" + kind, operands, meta, "elementwise", pattern_hint=kind)
 
 
 def decompose_sub_tensor(operands, meta, node_name):
