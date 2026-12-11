@@ -15,6 +15,7 @@ from xdsl.interpreters.utils.ptr import RawPtr, TypedPtr
 from m2m import convert
 from m2m.api import opaque_calls
 from m2m.ir.import_fx import FXImporter
+from tests.test_activation_boundary_semantics import native_activation
 
 
 class _Resize(torch.nn.Module):
@@ -104,7 +105,31 @@ def test_f32_antialias_resize_matches_torch_bits(shape, size, scales, authored):
     np.testing.assert_array_equal(_array(output).view(np.int32), expected)
 
 
-@pytest.mark.parametrize("shape,size", [((16, 12), (4, 6)), ((4, 2), (2, 1))])
+@pytest.mark.parametrize("optimization", ["-O0", "-O2"])
+def test_fixed_f32_antialias_upsample_matches_native_bits(tmp_path, optimization):
+    value = torch.randn((4, 3, 84, 84), generator=torch.Generator().manual_seed(23))
+    value[1, 0] = -0.0
+    value[1, 1] *= torch.finfo(torch.float32).tiny
+    value[1, 2, :4, :4] = torch.finfo(torch.float32).max
+    value[2, 0, 0, 0] = torch.inf
+    value[2, 1, -1, -1] = -torch.inf
+    value[2, 2, 0, -1] = torch.nan
+    value[3, 0, -1, 0] = torch.nan
+    value[3, 1, 41, 41:43] = torch.tensor([torch.inf, -torch.inf])
+    value[3, 2].zero_()
+    value[3, 2, 0, -1] = 1
+    value[3, 2, -1, 0] = -1
+
+    model = _Resize((256, 256), None)
+    exported = torch.export.export(model, (value,))
+    assert any(node.target is torch.ops.aten._upsample_bilinear2d_aa.vec for node in exported.graph.nodes)
+    assert not opaque_calls(FXImporter().import_graph(exported))
+    actual = native_activation(tmp_path, model, value.numpy(), optimization)
+    expected = model(value).numpy()
+    np.testing.assert_array_equal(actual.view(np.uint32), expected.view(np.uint32))
+
+
+@pytest.mark.parametrize("shape,size", [((16, 12), (4, 6)), ((4, 2), (2, 1)), ((84, 84), (256, 255))])
 def test_f32_antialias_resize_keeps_other_geometries_opaque(shape, size):
     value = torch.randn(1, 2, *shape)
     result = convert(_Resize(size, None), (value,))

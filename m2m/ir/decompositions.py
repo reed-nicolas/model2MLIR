@@ -4328,6 +4328,65 @@ def _antialias_bilinear2d_axis(source, axis, extent, *, fused):
     return [*operations, concat], concat.result
 
 
+def _antialias_bilinear2d_upsample_axis(source, axis, *, fused):
+    """ATen's AA tent filter for the fixed 84-to-256 upsample."""
+    from xdsl.dialects.arith import AddfOp, CmpiOp, ConstantOp, IndexCastOp, MulfOp, SelectOp
+    from xdsl.dialects.builtin import DenseIntOrFPElementsAttr, IndexType, f32, i64
+    from xdsl.dialects.linalg import IndexOp
+    from xdsl.dialects.math import FmaOp
+    from xdsl.dialects.tensor import ExtractOp
+    from xdsl.ir.affine import AffineExpr, AffineMap
+
+    # ATen clips the tap range before normalizing. For this ratio the center,
+    # tent weights and their sum are exactly representable in FP32.
+    taps = []
+    for i in range(256):
+        center = (84 / 256) * (i + 0.5)
+        first = max(int(center - 1.0 + 0.5), 0)
+        end = min(int(center + 1.0 + 0.5), 84)
+        weights = [1.0 - abs(j - center + 0.5) for j in range(first, end)]
+        total = sum(weights)
+        second_weight = weights[1] / total if len(weights) == 2 else 0.0
+        taps.append((first, end - 1, weights[0] / total, second_weight))
+
+    constants = []
+    for elem, values in zip((i64, i64, f32, f32), zip(*taps), strict=True):
+        typ = TensorType(elem, [256])
+        constants.append(ConstantOp(DenseIntOrFPElementsAttr.from_list(typ, list(values)), typ))
+
+    def interpolate(args, _):
+        first, last, w0, w1 = args
+        indices = [IndexOp(dim) for dim in range(4)]
+        coords = [index.results[0] for index in indices]
+        start, stop = IndexCastOp(first, IndexType()), IndexCastOp(last, IndexType())
+        coords[axis] = start.result
+        x0 = ExtractOp(source, coords, f32)
+        coords[axis] = stop.result
+        x1 = ExtractOp(source, coords, f32)
+        product = MulfOp(x0.result, w0)
+        operations = [*indices, start, stop, x0, x1, product]
+        if fused:
+            summed = FmaOp(x1.result, w1, product.result)
+        else:
+            second = MulfOp(x1.result, w1)
+            operations.append(second)
+            summed = AddfOp(product.result, second.result)
+        # The edge has one tap. Its result must not acquire a zero addend,
+        # which can change the result for signed zero or infinity.
+        one_tap = CmpiOp(first, last, "eq")
+        selected = SelectOp(one_tap.result, product.result, summed.result)
+        return [*operations, summed, one_tap, selected], selected.result
+
+    shape = list(_shape_of(source))
+    shape[axis] = 256
+    projection = AffineMap(4, 0, (AffineExpr.dimension(axis),))
+    operations, result = _elementwise(
+        [constant.result for constant in constants], TensorType(f32, shape), interpolate,
+        input_maps=[projection] * len(constants),
+    )
+    return [*constants, *operations], result
+
+
 def decompose_antialias_bilinear2d(operands, meta, node_name):
     import torch
 
@@ -4351,6 +4410,10 @@ def decompose_antialias_bilinear2d(operands, meta, node_name):
     else:
         scales = (_fx_arg(meta, 3, kwargs.get("scales_h")), _fx_arg(meta, 4, kwargs.get("scales_w")))
 
+    fixed_upsample = (
+        in_shape is not None and in_shape[2:] == [84, 84] and out_shape[2:] == [256, 256]
+        and isinstance(scales, (tuple, list)) and tuple(scales) == (None, None)
+    )
     if (
         in_shape is None or len(in_shape) != 4 or len(out_shape) != 4 or in_shape[:2] != out_shape[:2]
         or _t_elem(source) != f32 or elem != f32 or output.device.type != "cpu" or align is not False
@@ -4361,7 +4424,7 @@ def decompose_antialias_bilinear2d(operands, meta, node_name):
             not isinstance(output_size, (tuple, list)) or list(output_size) != out_shape[2:]
         )
         or not isinstance(scales, (tuple, list)) or len(scales) != 2
-        or any(
+        or not fixed_upsample and any(
             length not in (extent, 2 * extent) or length > 1 << 23
             or scale is not None and scale != extent / length
             for length, extent, scale in zip(in_shape[2:], out_shape[2:], scales, strict=True)
@@ -4374,9 +4437,14 @@ def decompose_antialias_bilinear2d(operands, meta, node_name):
     operations = []
     for axis in (3, 2):
         if in_shape[axis] != out_shape[axis]:
-            axis_ops, source = _antialias_bilinear2d_axis(
-                source, axis, out_shape[axis], fused=capability != "DEFAULT",
-            )
+            if fixed_upsample:
+                axis_ops, source = _antialias_bilinear2d_upsample_axis(
+                    source, axis, fused=capability != "DEFAULT",
+                )
+            else:
+                axis_ops, source = _antialias_bilinear2d_axis(
+                    source, axis, out_shape[axis], fused=capability != "DEFAULT",
+                )
             operations.extend(axis_ops)
     if not operations:
         return DecompResult(ops=[], result=source, region_ids=[], pattern_hint="resize")
