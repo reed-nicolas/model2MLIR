@@ -11,7 +11,7 @@ from __future__ import annotations
 import contextlib
 from collections import Counter
 import operator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from xdsl.dialects.builtin import ArrayAttr, DictionaryAttr, ModuleOp, StringAttr
@@ -76,6 +76,19 @@ def _arguments(exported: Any, example_inputs: tuple[Any, ...]) -> list[Argument]
     if next(user_inputs, None) is not None:
         raise ConversionError("example inputs exceed the exported user inputs")
     return arguments
+
+
+def _stored_as(argument: Argument, declared: Any) -> Argument:
+    """Store an argument a bound contract typed as another format of the same bytes in that format."""
+    import torch
+
+    formats = {"f8E4M3FN": torch.float8_e4m3fn, "f8E5M2": torch.float8_e5m2, "ui8": torch.uint8}
+    value, dtype = argument.value, formats.get(str(getattr(declared, "element_type", None)))
+    if dtype is None or not isinstance(value, torch.Tensor) or value.dtype == dtype:
+        return argument
+    if dtype.itemsize != value.dtype.itemsize:
+        raise ConversionError(f"argument {argument.name} is {value.dtype}, its function type is {declared}")
+    return replace(argument, value=value.view(dtype))
 
 
 def _aten_ops(exported: Any) -> dict[str, int]:
@@ -223,8 +236,9 @@ def _convert_exported_program(
     if errors:
         raise ConversionError(f"{len(errors)} import errors: {errors[:3]}")
     module.attributes["prov.level"] = StringAttr("linalg-on-tensors")
-    arguments = _arguments(exported, example_inputs)
     entry = next(op for op in module.ops if isinstance(op, FuncOp) and op.sym_name.data == func_name)
+    arguments = [_stored_as(argument, declared) for argument, declared
+                 in zip(_arguments(exported, example_inputs), entry.function_type.inputs.data, strict=True)]
     identities = []
     for argument in arguments:
         identity = {"prov.arg_name": StringAttr(argument.name), "prov.arg_kind": StringAttr(argument.kind)}
