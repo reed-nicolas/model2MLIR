@@ -237,17 +237,18 @@ def _rms_norm_site(cast_back: Any) -> tuple[Any, int, float, list[Any]] | None:
     return None
 
 
-def fuse_decomposed_rms_norms(exported: Any) -> int:
+def fuse_decomposed_rms_norms(exported: Any) -> dict[str, list[str]]:
     """Rewrite a decomposed BF16 RMSNorm as the one ``aten.rms_norm`` it computes.
 
     ``(x.float() * rsqrt(x.float().pow(2).mean(-1, keepdim=True) + eps)).to(bfloat16)`` is
     ``aten.rms_norm(x, [x.shape[-1]], None, eps)`` for a BF16 ``x``: the framework kernel widens,
     squares, takes the same mean, adds the same scalar, and narrows once. Keeping the norm whole
     lets a backend bind it before its mean becomes a loop. Any other reader, exponent, axis,
-    epsilon operand or dtype leaves the graph unchanged.
+    epsilon operand or dtype leaves the graph unchanged. Returns, for each new node name, the names
+    of the nodes it replaced, cast back first, so a consumer can bind each norm by lineage.
     """
     graph = exported.graph
-    rewritten = 0
+    rewritten = {}
     for node in list(graph.nodes):
         site = _rms_norm_site(node) if node.op == "call_function" else None
         if site is None:
@@ -260,9 +261,9 @@ def fuse_decomposed_rms_norms(exported: Any) -> int:
                                   for erased in dead if erased.target is not _METADATA_ASSERT]
         carry_lineage(norm, *dead)
         node.replace_all_uses_with(norm)
+        rewritten[norm.name] = [erased.name for erased in dead]
         for erased in dead:
             graph.erase_node(erased)
-        rewritten += 1
     if rewritten:
         exported.graph_module.recompile()
     return rewritten

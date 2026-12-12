@@ -37,7 +37,7 @@ def test_decomposed_norm_becomes_rms_norm_with_the_same_bits(width, epsilon):
     x = (torch.randn(2, 7, width, generator=torch.Generator().manual_seed(width)) * 3).to(torch.bfloat16)
     x[0, 0, 0] = 0.0
     exported = export_module(model, (x,))
-    assert fuse_decomposed_rms_norms(exported) == 1
+    assert list(fuse_decomposed_rms_norms(exported)) == ["rms_norm_default"]
     targets = _targets(exported)
     assert targets.count("aten.rms_norm.default") == 1
     assert not {"aten.mean.dim", "aten.rsqrt.default", "aten.pow.Tensor_Scalar"} & set(targets)
@@ -54,7 +54,7 @@ def test_other_graphs_are_unchanged(change):
     x = torch.randn(4, 64).to(torch.bfloat16)
     exported = export_module(model, (x,))
     before = _targets(exported)
-    assert fuse_decomposed_rms_norms(exported) == 0
+    assert fuse_decomposed_rms_norms(exported) == {}
     assert _targets(exported) == before
 
 
@@ -62,7 +62,7 @@ def test_float32_input_is_unchanged():
     model = Decomposed(64)
     x = torch.randn(4, 64)
     exported = export_module(model, (x,))
-    assert fuse_decomposed_rms_norms(exported) == 0
+    assert fuse_decomposed_rms_norms(exported) == {}
 
 
 def test_conversion_keeps_the_norm_and_its_mean_as_one_source_site():
