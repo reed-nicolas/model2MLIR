@@ -780,6 +780,32 @@ class FXImporter:
                             _forward_fx_meta(emitted, node.meta)
                             self.operations[emitted] = node.name
                     continue
+            from m2m.contract_tile import binding as _contract_binding
+
+            bound = _contract_binding(target_str)
+            if bound is not None:
+                from m2m.ir.contract import ContractQuantizeOp, ContractScaledTileOp
+
+                kind, attributes, positions = bound
+                values = [node.args[i] if i < len(node.args) else None for i in positions]
+                operands = [value_map[arg.name] for arg in values if arg is not None]
+                vals = node.meta.get("val")
+                vals = list(vals) if isinstance(vals, (tuple, list)) else [vals]
+                types = [_tensor_type_from_meta(v) for v in vals]
+                op_class = ContractQuantizeOp if kind == "quantize" else ContractScaledTileOp
+                op = op_class.create(
+                    operands=operands, result_types=types,
+                    attributes={name: StringAttr(value) for name, value in attributes.items()},
+                )
+                _forward_fx_meta(op, node.meta)
+                block.add_op(op)
+                self.operations[op] = node.name
+                if len(op.results) > 1:
+                    multi_results[node.name] = list(op.results)
+                value_map[node.name] = op.results[0]
+                self.decomposed_count += 1
+                continue
+
             result_type = node_types.get(node.name)
             if result_type is None:
                 self.diagnostics.append(
