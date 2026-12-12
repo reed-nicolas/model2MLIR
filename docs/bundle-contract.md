@@ -156,6 +156,16 @@ export, because the integer golden is computed in PyTorch.
 Floating-point precision follows the source program: an operation PyTorch computes in
 float64 (for example a sinusoidal embedding) stays float64.
 
+### Contract operations
+
+A backend can import calls of its own operator as typed contract operations instead of opaque calls. `m2m.contract_tile.bind_operator(operator, kind, declare)` registers `declare(args, kwargs)`, which receives the call's arguments with each tensor as its fake value and returns a `Binding` or None to leave that call opaque. A `Binding` names the four pins (`unit`, `mapping`, `design_sha256`, `contract_sha256`), the positions of the bound operands, the operand and result MLIR types taken from the backend's design, and a `configuration` of integers and strings. Registering an operator again with the same kind and declaration is a no-op; any other registration of it is refused.
+
+Kind `quantize` emits `m2m_contract.quantize(input) -> (codes, scale)`, whose optional `configuration` dictionary holds the values its contract leaves to the call, such as a static scale code. Kind `scaled_tile` emits `m2m_contract.scaled_tile(lhs, lhs_scale, rhs, rhs_scale[, bias]) -> output`. Both carry the four pins as string attributes; `m2m_contract.tile(lhs, rhs[, seed])` is the unscaled form.
+
+Import refuses a bound operand passed by keyword, omitted, or None, a bound operand whose type differs from the declared one, and a bound result read by unbound IR as another type. A function argument read only by bound operands takes the declared type when its shape and element width agree, and the bundle stores its bytes in that dtype (for example uint8 codes as `f8E4M3FN`), so `bundle.json` and the IR agree.
+
+The contract's arithmetic is the backend design's, and the golden is what the source program computes. A lowering must match the source, including its rounding: a source that adds a BF16 bias with round to nearest even needs a lowering that adds it with round to nearest even.
+
 ### Provenance attributes
 
 | Attribute | Meaning |

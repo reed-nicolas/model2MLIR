@@ -532,6 +532,8 @@ class FXImporter:
             if tt is not None:
                 node_types[node.name] = tt
 
+        contracts = _bound_calls(call_nodes, node_types)
+
         # All placeholders become func args
         arg_types: list[Attribute] = []
         for p in placeholders:
@@ -780,6 +782,17 @@ class FXImporter:
                             _forward_fx_meta(emitted, node.meta)
                             self.operations[emitted] = node.name
                     continue
+            if node.name in contracts:
+                op = _contract_op(node, contracts, value_map, node_types)
+                _forward_fx_meta(op, node.meta)
+                block.add_op(op)
+                self.operations[op] = node.name
+                if len(op.results) > 1:
+                    multi_results[node.name] = list(op.results)
+                value_map[node.name] = op.results[0]
+                self.decomposed_count += 1
+                continue
+
             result_type = node_types.get(node.name)
             if result_type is None:
                 self.diagnostics.append(
@@ -1182,6 +1195,90 @@ def _zero_fill_contraction_accumulators(module: ModuleOp) -> None:
         block.insert_op_before(zero, op)
         block.insert_op_before(fill, op)
         op.operands[len(op.inputs)] = fill.results[0]
+
+
+def _bound_calls(call_nodes, node_types):
+    """Declare each bound call, and type a placeholder read only by bound operands as they declare."""
+    from torch.fx.node import map_arg
+    from xdsl.parser import Parser
+
+    from m2m.contract_tile import KINDS, Binding, BindingError, binding
+    from m2m.ir.text import context
+
+    def fake(arg):
+        return arg.meta.get("val")
+
+    bound = {}
+    for node in call_nodes:
+        entry = binding(_canonicalize_fx_target_str(str(node.target)))
+        declared = entry and entry[1](map_arg(node.args, fake), map_arg(dict(node.kwargs), fake))
+        if not declared:
+            continue
+        counts, results = KINDS[entry[0]]
+        if (not isinstance(declared, Binding) or len(declared.operands) not in counts
+                or len(declared.operand_types) != len(declared.operands) or len(declared.result_types) != results):
+            raise BindingError(f"{node.name}: {entry[0]} takes {counts} operands and {results} results")
+        for position in declared.operands:
+            if position >= len(node.args):
+                raise BindingError(f"{node.name}: operand {position} is passed by keyword or omitted")
+            if not isinstance(node.args[position], torch.fx.Node):
+                raise BindingError(f"{node.name}: operand {position} is {node.args[position]!r}, not a tensor")
+        bound[node.name] = (node, entry[0], declared, [Parser(context(), t).parse_attribute() for t in
+                                                       (*declared.operand_types, *declared.result_types)])
+    retyped = {}
+    for node, _, declared, types in bound.values():
+        for position, declared_type in zip(declared.operands, types):
+            arg = node.args[position]
+            actual = node_types.get(arg.name)
+            if arg.op != "placeholder" or actual == declared_type or not _only_bound_operands(arg, bound):
+                continue
+            if (actual is None or actual.get_shape() != declared_type.get_shape()
+                    or actual.element_type.bitwidth != declared_type.element_type.bitwidth
+                    or retyped.setdefault(arg.name, declared_type) != declared_type):
+                raise BindingError(f"{node.name}: operand {position} is {actual}, "
+                                   f"the contract declares {declared_type}")
+    node_types.update(retyped)
+    return bound
+
+
+def _only_bound_operands(value, bound):
+    return all(user.name in bound and value not in user.kwargs.values()
+               and all(i in bound[user.name][2].operands for i, arg in enumerate(user.args) if arg is value)
+               for user in value.users)
+
+
+def _contract_op(node, bound, value_map, node_types):
+    from xdsl.dialects.builtin import DictionaryAttr, IntegerAttr
+
+    from m2m.contract_tile import BindingError
+    from m2m.ir.contract import ContractQuantizeOp, ContractScaledTileOp
+
+    _, kind, declared, types = bound[node.name]
+    operand_types, result_types = types[:len(declared.operands)], types[len(declared.operands):]
+    operands = [value_map[node.args[position].name] for position in declared.operands]
+    for position, value, declared_type in zip(declared.operands, operands, operand_types):
+        if value.type != declared_type:
+            raise BindingError(f"{node.name}: operand {position} is {value.type}, "
+                               f"the contract declares {declared_type}")
+    readers = {0: node}
+    if len(result_types) > 1:
+        if any(user.target is not operator.getitem for user in node.users):
+            raise BindingError(f"{node.name}: its results are read other than by index")
+        readers = {user.args[1]: user for user in node.users}
+    for index, reader in readers.items():
+        if not _only_bound_operands(reader, bound) and node_types.get(reader.name) != result_types[index]:
+            raise BindingError(f"{node.name}: result {index} is read as {node_types.get(reader.name)}, "
+                               f"the contract declares {result_types[index]}")
+    attributes = {key: StringAttr(getattr(declared, key))
+                  for key in ("unit", "mapping", "design_sha256", "contract_sha256")}
+    if declared.configuration:
+        if kind != "quantize" or any(type(v) not in (int, str) for v in declared.configuration.values()):
+            raise BindingError(f"{node.name}: only a quantizer carries a configuration of integers and strings")
+        attributes["configuration"] = DictionaryAttr({
+            key: IntegerAttr(value, 64) if type(value) is int else StringAttr(value)
+            for key, value in declared.configuration.items()})
+    op_class = ContractQuantizeOp if kind == "quantize" else ContractScaledTileOp
+    return op_class.create(operands=operands, result_types=result_types, attributes=attributes)
 
 
 def fx_to_xdsl(
