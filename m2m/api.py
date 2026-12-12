@@ -17,7 +17,9 @@ from typing import Any
 from xdsl.dialects.builtin import ArrayAttr, DictionaryAttr, ModuleOp, StringAttr
 from xdsl.dialects.func import CallOp, FuncOp
 
-from m2m.export import copy_exported_program, export_module, is_exported_program, prepare_program
+from m2m.export import (
+    copy_exported_program, export_module, fuse_decomposed_rms_norms, is_exported_program, prepare_program,
+)
 from m2m.ir.text import module_to_text
 
 #: Argument kinds, matching ``torch.export`` input kinds.
@@ -210,6 +212,7 @@ def _convert_exported_program(
     from m2m.ir import decompositions as builtin_decompositions
     from m2m.ir.import_fx import FXImporter
 
+    fuse_decomposed_rms_norms(original)
     sites = original_sites(original, extra_targets=decompositions or ())
     _bind_bf16_batch_norm_layouts(original, example_inputs)
     exported, source_values = _prepare_with_source_results(original, example_inputs, source_results)

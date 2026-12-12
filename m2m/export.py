@@ -11,7 +11,9 @@ import operator
 from typing import Any
 
 import torch
+from torch.fx.traceback import NodeSource, NodeSourceAction
 
+from m2m.coverage import carry_lineage
 from m2m.ir.export_decomps import export_gap_decompositions, inline_set_grad_hops
 
 _HOP_FIXPOINT_LIMIT = 8
@@ -167,6 +169,105 @@ def _masked_copies_to_select(exported: Any) -> int:
     return rewritten
 
 
+_CASTS = (torch.ops.aten.to.dtype, torch.ops.aten._to_copy.default)
+_METADATA_ASSERT = torch.ops.aten._assert_tensor_metadata.default
+
+
+def _cast_source(node: Any, dtype: Any) -> Any:
+    """The input of ``node`` if it only converts one tensor to ``dtype``, else None."""
+    if not isinstance(node, torch.fx.Node) or node.op != "call_function" or node.target not in _CASTS:
+        return None
+    if node.target is torch.ops.aten.to.dtype:
+        if len(node.args) != 2 or node.kwargs or node.args[1] is not dtype:
+            return None
+    elif len(node.args) != 1 or set(node.kwargs) - {"dtype", "layout", "device"} or node.kwargs.get("dtype") is not dtype:
+        return None
+    value = node.meta.get("val")
+    source = node.args[0]
+    if (value is None or value.dtype is not dtype or not isinstance(source, torch.fx.Node)
+            or (node.kwargs.get("device") not in (None, value.device))
+            or (node.kwargs.get("layout") not in (None, torch.strided))):
+        return None
+    return source
+
+
+def _only_users(node: Any, users: set[Any]) -> bool:
+    return set(node.users) == users
+
+
+def _rms_norm_site(cast_back: Any) -> tuple[Any, int, float, list[Any]] | None:
+    """Match ``(x.float() * rsqrt(x.float().pow(2).mean(-1, keepdim=True) + eps)).to(x.dtype)``."""
+    normalized = _cast_source(cast_back, torch.bfloat16)
+    if (normalized is None or normalized.target is not torch.ops.aten.mul.Tensor
+            or len(normalized.args) != 2 or normalized.kwargs):
+        return None
+    asserts = [user for user in normalized.users if user is not cast_back]
+    if any(user.target is not _METADATA_ASSERT or user.users or user.args[0] is not normalized
+           or user.kwargs.get("dtype", user.args[3] if len(user.args) > 3 else None) not in (None, torch.float32)
+           for user in asserts):
+        return None
+    for wide, inverse in (normalized.args, normalized.args[::-1]):
+        if not (isinstance(inverse, torch.fx.Node) and inverse.target is torch.ops.aten.rsqrt.default):
+            continue
+        x = _cast_source(wide, torch.float32)
+        if x is None or x.meta.get("val") is None or x.meta["val"].dtype is not torch.bfloat16:
+            continue
+        shape = x.meta["val"].shape
+        if not shape or not all(type(size) is int and size > 0 for size in shape):
+            continue
+        shifted = inverse.args[0] if len(inverse.args) == 1 and not inverse.kwargs else None
+        if (not isinstance(shifted, torch.fx.Node) or shifted.target is not torch.ops.aten.add.Tensor
+                or len(shifted.args) != 2 or shifted.kwargs or type(shifted.args[1]) not in (int, float)):
+            continue
+        mean = shifted.args[0]
+        if (not isinstance(mean, torch.fx.Node) or mean.target is not torch.ops.aten.mean.dim
+                or len(mean.args) != 3 or mean.kwargs or mean.args[2] is not True
+                or [axis % len(shape) for axis in mean.args[1]] != [len(shape) - 1]):
+            continue
+        square = mean.args[0]
+        if (not isinstance(square, torch.fx.Node) or square.target is not torch.ops.aten.pow.Tensor_Scalar
+                or square.args != (wide, 2) or square.kwargs):
+            continue
+        chain = (square, mean, shifted, inverse)
+        if not (_only_users(wide, {square, normalized}) and all(
+                _only_users(node, {after}) for node, after in zip(chain, (*chain[1:], normalized)))):
+            continue
+        dead = [cast_back, *asserts, normalized, inverse, shifted, mean, square, wide]
+        return x, shape[-1], float(shifted.args[1]), dead
+    return None
+
+
+def fuse_decomposed_rms_norms(exported: Any) -> int:
+    """Rewrite a decomposed BF16 RMSNorm as the one ``aten.rms_norm`` it computes.
+
+    ``(x.float() * rsqrt(x.float().pow(2).mean(-1, keepdim=True) + eps)).to(bfloat16)`` is
+    ``aten.rms_norm(x, [x.shape[-1]], None, eps)`` for a BF16 ``x``: the framework kernel widens,
+    squares, takes the same mean, adds the same scalar, and narrows once. Keeping the norm whole
+    lets a backend bind it before its mean becomes a loop. Any other reader, exponent, axis,
+    epsilon operand or dtype leaves the graph unchanged.
+    """
+    graph = exported.graph
+    rewritten = 0
+    for node in list(graph.nodes):
+        site = _rms_norm_site(node) if node.op == "call_function" else None
+        if site is None:
+            continue
+        x, width, epsilon, dead = site
+        with graph.inserting_before(node):
+            norm = graph.call_function(torch.ops.aten.rms_norm.default, (x, [width], None, epsilon))
+        norm.meta = dict(node.meta)
+        norm.meta["from_node"] = [NodeSource(erased, "fuse_decomposed_rms_norms", NodeSourceAction.REPLACE)
+                                  for erased in dead if erased.target is not _METADATA_ASSERT]
+        carry_lineage(norm, *dead)
+        node.replace_all_uses_with(norm)
+        for erased in dead:
+            graph.erase_node(erased)
+        rewritten += 1
+    if rewritten:
+        exported.graph_module.recompile()
+    return rewritten
+
+
 def prepare_program(model: Any, example_inputs: tuple[Any, ...]) -> Any:
     """Return a decomposed, flat ``ExportedProgram`` ready for the FX importer."""
     exported = model if is_exported_program(model) else export_module(model, example_inputs)
@@ -179,4 +280,4 @@ def prepare_program(model: Any, example_inputs: tuple[Any, ...]) -> Any:
     return prepared
 
 
-__all__ = ["export_module", "is_exported_program", "prepare_program"]
+__all__ = ["export_module", "fuse_decomposed_rms_norms", "is_exported_program", "prepare_program"]
