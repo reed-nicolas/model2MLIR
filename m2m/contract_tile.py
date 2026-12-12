@@ -49,7 +49,7 @@ class Binding:
 
 
 #: kind -> (admitted operand counts, result count)
-KINDS = {"quantize": ((1,), 2), "scaled_tile": ((4, 5), 1)}
+KINDS = {"quantize": ((1,), 2), "map": ((1,), 1), "scaled_tile": ((4, 5), 1)}
 _bindings = {}
 
 

@@ -1251,7 +1251,7 @@ def _contract_op(node, bound, value_map, node_types):
     from xdsl.dialects.builtin import DictionaryAttr, IntegerAttr
 
     from m2m.contract_tile import BindingError
-    from m2m.ir.contract import ContractQuantizeOp, ContractScaledTileOp
+    from m2m.ir.contract import ContractMapOp, ContractQuantizeOp, ContractScaledTileOp
 
     _, kind, declared, types = bound[node.name]
     operand_types, result_types = types[:len(declared.operands)], types[len(declared.operands):]
@@ -1277,7 +1277,7 @@ def _contract_op(node, bound, value_map, node_types):
         attributes["configuration"] = DictionaryAttr({
             key: IntegerAttr(value, 64) if type(value) is int else StringAttr(value)
             for key, value in declared.configuration.items()})
-    op_class = ContractQuantizeOp if kind == "quantize" else ContractScaledTileOp
+    op_class = {"quantize": ContractQuantizeOp, "map": ContractMapOp, "scaled_tile": ContractScaledTileOp}[kind]
     return op_class.create(operands=operands, result_types=result_types, attributes=attributes)
 
 

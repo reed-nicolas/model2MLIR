@@ -8,7 +8,7 @@ from m2m import contract_tile
 from m2m.api import convert
 from m2m.bundle import _tensor_entry
 from m2m.contract_tile import Binding, BindingError, bind_operator
-from m2m.ir.contract import ContractQuantizeOp, ContractScaledTileOp
+from m2m.ir.contract import ContractMapOp, ContractQuantizeOp, ContractScaledTileOp
 from m2m.ir.import_fx import fx_to_xdsl
 from m2m.ir.text import parse_module
 
@@ -93,6 +93,20 @@ def test_bound_calls_take_the_types_their_contracts_declare():
     weight = next(a for a in graph.arguments if a.target == "w")
     assert str(product.rhs.type) == "tensor<3x4xf8E4M3FN>" == f"tensor<3x4x{_tensor_entry(weight.value)['dtype']}>"
     assert torch.equal(weight.value.view(torch.uint8), Model().w)
+
+
+def test_an_elementwise_call_binds_as_a_map(monkeypatch):
+    bind_operator(torch.ops.aten.relu.default, "map", lambda args, kwargs: Binding(
+        **PINS, mapping="rectify", contract_sha256="4" * 64, operands=(0,), operand_types=("tensor<2x3xbf16>",),
+        result_types=("tensor<2x3xbf16>",)))
+    graph = _convert(Model())
+    assert not graph.opaque_calls
+    module = parse_module(graph.mlir_text)
+    module.verify()
+    [product] = [op for op in module.walk() if isinstance(op, ContractScaledTileOp)]
+    [rectify] = [op for op in module.walk() if isinstance(op, ContractMapOp)]
+    assert rectify.input is product.output and rectify.mapping.data == "rectify"
+    assert not any(op.name == "linalg.generic" for op in module.walk())
 
 
 def test_a_declaration_may_leave_a_call_unbound(monkeypatch):
