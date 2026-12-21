@@ -156,11 +156,14 @@ def _bind_bf16_batch_norm_layouts(exported: Any, example_inputs: tuple[Any, ...]
             node.meta["val"] = recorded.fake_mode.from_tensor(actual, static_shapes=True)
 
 
-def _prepare_with_source_results(original, example_inputs, source_results):
+def _prepare_with_source_results(original, example_inputs, source_results, sites, overrides):
     import torch
     from torch.export.graph_signature import OutputKind, OutputSpec, TensorArgument
 
+    from m2m.ir.constants import fold_constants
+
     if not source_results:
+        fold_constants(original, sites, overrides)
         return prepare_program(original, example_inputs), ()
     graph = original.graph
     output = next(node for node in graph.nodes if node.op == "output")
@@ -185,6 +188,7 @@ def _prepare_with_source_results(original, example_inputs, source_results):
     signature.out_spec = torch.utils._pytree.tree_structure(tuple(range(len(output.args[0]))))
     original.graph_module.recompile()
 
+    fold_constants(original, sites, overrides)
     prepared = prepare_program(original, example_inputs)
     output = next(node for node in prepared.graph.nodes if node.op == "output")
     count = len(requested)
@@ -212,7 +216,8 @@ def _convert_exported_program(
 
     sites = original_sites(original, extra_targets=decompositions or ())
     _bind_bf16_batch_norm_layouts(original, example_inputs)
-    exported, source_values = _prepare_with_source_results(original, example_inputs, source_results)
+    exported, source_values = _prepare_with_source_results(
+        original, example_inputs, source_results, sites, decompositions or ())
     provenance = trace_sites(exported, sites)
     importer = FXImporter(func_name=func_name, dynamic_decompositions=dict(decompositions or {}))
     selection = (builtin_decompositions.conv_lowering(conv_lowering) if conv_lowering is not None

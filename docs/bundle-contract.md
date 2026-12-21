@@ -187,6 +187,13 @@ CPU dtypes, zero offsets and exact row-major strides, including singleton dimens
 Capture refuses lazy views, overlapping tensor bytes, shared memory and file mappings.
 Conversion and golden replay use separate copies of only the serialized tensor bytes. Capture refuses explicit storage views that may observe omitted backing bytes.
 
+During import, the FX interpreter folds any closed allowlisted math over stored tensors.
+This includes both table construction and ordinary arithmetic such as multiplying two buffers.
+User inputs, parameters, and buffers the program mutates stay live.
+A shared result is stored once before its consumers' views and casts.
+Each evaluated site in `deployed_aten_sites` records `folded_sha256` over the contiguous result bytes.
+A folded value used by the remaining graph also records `folded_target`, the target of its `constant` argument in `weights.safetensors`.
+
 Each program carries `original_aten_sites` from the exported framework graph and `deployed_aten_sites` from the graph passed to conversion. Each site includes the overload and operand signatures. A deployed site's `decomposed_nodes` and the emitted `prov.original_sites` attribute use FX decomposition ancestry. A PT2E rewrite produces a new graph, so site names across the quantizer boundary have separate identities.
 
 Provider rules receive available source IDs in `_original_sites`. Site records include the registered schema when available.

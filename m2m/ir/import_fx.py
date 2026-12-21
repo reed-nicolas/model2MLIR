@@ -514,6 +514,9 @@ class FXImporter:
 
     def import_graph(self, exported_program: Any, *, source_results=()) -> ModuleOp:
         """Convert an ExportedProgram's FX graph to an xDSL module."""
+        from m2m.ir.constants import lift_tensor_attrs
+
+        lift_tensor_attrs(exported_program)
         reset_region_counters()
         self._pending_extern_funcs = []
         graph = exported_program.graph
@@ -567,26 +570,6 @@ class FXImporter:
         multi_results: dict[str, list[SSAValue]] = {}  # split/unbind: node -> per-output SSA
         for i, p in enumerate(placeholders):
             value_map[p.name] = block.args[i]
-
-        # Materialize get_attr lifted tensor constants as typed values so ops that consume
-        # them resolve. We materialize by TYPE from meta (data elided, like weights) -- this
-        # also handles get_attr nodes lifted in from inlined no_grad/autocast subgraphs, whose
-        # backing attribute lives on a child module (we never read it, only its meta type).
-        from xdsl.dialects.tensor import EmptyOp as _EmptyOp
-
-        for node in nodes:
-            if node.op != "get_attr":
-                continue
-            tt = node_types.get(node.name)
-            if tt is None:
-                continue
-            op = _EmptyOp([], tt)
-            op.attributes["prov.op"] = StringAttr("const")
-            op.attributes["prov.family"] = StringAttr("fill")
-            op.attributes["prov.get_attr"] = StringAttr(str(node.target))
-            _forward_fx_meta(op, node.meta)
-            block.add_op(op)
-            value_map[node.name] = op.results[0]
 
         # Track external function declarations for opaque fallback
         extern_funcs: list[FuncOp] = []
