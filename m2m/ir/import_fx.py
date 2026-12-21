@@ -43,6 +43,7 @@ def _canonicalize_fx_target_str(s: str) -> str:
 from xdsl.dialects.builtin import (
     ArrayAttr,
     BFloat16Type,
+    DYNAMIC_INDEX,
     DictionaryAttr,
     FlatSymbolRefAttr,
     Float16Type,
@@ -265,11 +266,12 @@ def _coerce_static_dim(dim: Any) -> int:
     so capture continues; downstream passes that need static shapes will
     short-circuit through their own dynamic-shape paths.
     """
+    # int() specializes a backed SymInt to the example input's size.
+    if isinstance(dim, torch.SymInt):
+        return DYNAMIC_INDEX
     try:
         return int(dim)
     except Exception:
-        from xdsl.dialects.builtin import DYNAMIC_INDEX
-
         return DYNAMIC_INDEX
 
 
