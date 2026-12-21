@@ -70,6 +70,8 @@ def _decomposition_table(exported: Any) -> dict[Any, Any]:
     table = dict(torch.export.default_decompositions())
     for kernel in _FRAMEWORK_KERNELS:
         table.pop(kernel, None)
+    # Keep the strided window visible instead of expanding it into index tensors.
+    table.pop(torch.ops.aten.im2col.default, None)
     table.update(export_gap_decompositions())
     default_assert = torch.ops.aten._assert_async.default
     if any(node.op == "call_function" and node.target is default_assert
